@@ -12,8 +12,9 @@ from langgraph.checkpoint.memory import MemorySaver
 STORE_URL = os.environ.get("STORE_URL", "https://mooneye.in")
 CURRENCY = os.environ.get("CURRENCY", "₹")
 MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
-REFRESH_SECONDS = 6 * 3600
+REFRESH_SECONDS = 6 * 3600          # reload products every 6 hours
 
+# ---------------- Products ----------------
 def load_products(store_url):
     rows, page = [], 1
     while True:
@@ -47,6 +48,7 @@ def get_products():
                 raise
     return _cache["df"]
 
+# ---------------- Search ----------------
 STOP = {"show", "the", "and", "for", "with", "under", "below", "want", "any", "some", "please", "need",
         "looking", "buy", "what", "have", "you", "your", "which", "best", "price", "less", "than",
         "inr", "usd", "hii", "hello", "can", "get", "from", "that", "this", "are", "there", "give"}
@@ -72,4 +74,69 @@ def search_products(text, top=5):
         res = res[~res["title"].str.lower().str.contains("nose|septum|earring")]
     budget = find_budget(text)
     if budget:
-        res = res[res["price"]
+        res = res[res["price"] <= budget]
+    res = res.sort_values(["score", "in_stock"], ascending=False).head(top)
+    if res.empty:
+        return "NO MATCHING PRODUCTS"
+    return "\n".join(f"- {r.title} | {CURRENCY}{r.price:,.0f} | {'in stock' if r.in_stock else 'out of stock'} | {r.url}"
+                     for r in res.itertuples())
+
+# ---------------- LangGraph bot ----------------
+class State(MessagesState):
+    found: str
+
+def retrieve(state: State):
+    return {"found": search_products(state["messages"][-1].content)}
+
+llm = ChatGroq(model=MODEL, temperature=0.3)
+
+RULES = (f"You are a friendly sales assistant for a jewelry store. All prices are in {CURRENCY}. "
+         "Reply in 2-5 short sentences of plain text (no tables, no markdown headings). "
+         "Only recommend products listed under PRODUCTS FOUND that match what the customer asked for, "
+         "with their exact price and full link. "
+         "Never invent products, prices, discounts or policies. "
+         "If PRODUCTS FOUND is empty, chat politely and ask what jewelry they are looking for. "
+         "If it says NO MATCHING PRODUCTS, or none match, say you couldn't find a match and ask about style or budget. "
+         "For shipping, returns or order status, ask the customer to contact support.")
+
+def answer(state: State):
+    context = SystemMessage(content=RULES + "\n\nPRODUCTS FOUND:\n" + state["found"])
+    return {"messages": [llm.invoke([context] + state["messages"][-10:])]}
+
+g = StateGraph(State)
+g.add_node("retrieve", retrieve)
+g.add_node("answer", answer)
+g.add_edge(START, "retrieve")
+g.add_edge("retrieve", "answer")
+g.add_edge("answer", END)
+bot = g.compile(checkpointer=MemorySaver())
+
+# ---------------- Web API ----------------
+app = FastAPI()
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=os.environ.get("ALLOWED_ORIGINS", "https://mooneye.in,https://www.mooneye.in").split(","),
+    allow_methods=["POST", "GET"],
+    allow_headers=["*"],
+)
+
+class ChatIn(BaseModel):
+    session_id: str
+    message: str
+
+@app.get("/")
+def health():
+    return {"status": "ok"}
+
+@app.post("/chat")
+def chat(body: ChatIn):
+    text = body.message.strip()[:500]
+    if not text:
+        return {"reply": "Please type a message."}
+    try:
+        out = bot.invoke({"messages": [("user", text)]},
+                         config={"configurable": {"thread_id": body.session_id[:64]}})
+        return {"reply": out["messages"][-1].content}
+    except Exception as e:
+        print("Chat error:", e)
+        return {"reply": "Sorry, I'm having trouble right now. Please try again in a minute."}
