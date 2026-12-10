@@ -70,8 +70,9 @@ def search_products(text, top=5):
     res = products.assign(score=score)
     res = res[res["score"] > 0]
     q = text.lower()
-    if "ring" in q and not any(w in q for w in ["nose", "septum", "ear"]):
-        res = res[~res["title"].str.lower().str.contains("nose|septum|earring")]
+    if "ring" in q and not any(w in q for w in ["nose", "septum", "ear", "toe", "bichiya", "bichhiya"]):
+        # customer asked for (finger) rings: drop nose rings, earrings and toe rings
+        res = res[~res["title"].str.lower().str.contains(r"nose|septum|earring|toe[\s-]*ring|bichh?iya", regex=True)]
     budget = find_budget(text)
     if budget:
         res = res[res["price"] <= budget]
